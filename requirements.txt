@@ -1,0 +1,2 @@
+# No third-party dependencies — the project is standard-library only.
+# This file exists so Vercel/CI detect the Python runtime.
