@@ -13,6 +13,7 @@ are out of scope. Aggregation rules:
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from decimal import Decimal
 from xml.etree.ElementTree import Element, fromstring, iterparse
@@ -128,7 +129,27 @@ def parse_saft_row51(xml_str: str) -> SaftRow51:
     return result
 
 
-def parse_saft_row51_stream(source) -> SaftRow51:
+class _CountingReader:
+    """Wrap a binary stream and tally bytes read, so a streaming parser can report how
+    far through the input it is without knowing the parser's internal position."""
+
+    def __init__(self, fh) -> None:
+        self._fh = fh
+        self.count = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._fh.read(size)
+        self.count += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+
+
+def parse_saft_row51_stream(source, on_progress=None, total_bytes=None) -> SaftRow51:
     """Streaming equivalent of `parse_saft_row51` for large SAF-T files.
 
     `source` is anything `iterparse` accepts: a filesystem path or a binary file-like
@@ -139,24 +160,67 @@ def parse_saft_row51_stream(source) -> SaftRow51:
     Scope matches `parse_saft_row51` exactly: only Invoice elements inside
     SourceDocuments/PurchaseInvoices are counted. SalesInvoices / GeneralLedgerEntries
     live in sibling sections, so their Invoice events fire while `purchases` is None and
-    are skipped."""
+    are skipped.
+
+    Progress: if `on_progress` is given it is called as `on_progress(bytes_read, total)`
+    roughly every 200 invoices and once more at completion. `total` is the file size when
+    `source` is a path, otherwise the caller-supplied `total_bytes` (e.g. a Content-Length
+    / Blob size), or None when unknown. The reported percentage is capped at 99 until the
+    parse actually finishes, so a UI never shows 100% before the result is ready."""
+    opened = None
+    if isinstance(source, (str, bytes, os.PathLike)):
+        opened = open(source, "rb")
+        stream = opened
+        if total_bytes is None:
+            try:
+                total_bytes = os.path.getsize(source)
+            except OSError:
+                total_bytes = None
+    else:
+        stream = source
+
+    reader = _CountingReader(stream)
     result = SaftRow51()
     purchases: Element | None = None
+    seen = 0
+    last_pct = -1
 
-    for event, elem in iterparse(source, events=("start", "end")):
-        name = local(elem.tag)
-        if event == "start":
-            if name == "PurchaseInvoices":
-                purchases = elem
-        elif name == "Invoice" and purchases is not None:
-            _fold_invoice(result, elem)
-            # Drop the now-processed subtree so memory stays flat across millions of rows.
-            elem.clear()
-            try:
-                purchases.remove(elem)
-            except ValueError:
-                pass
-        elif name == "PurchaseInvoices":
-            purchases = None
+    def _report(final: bool = False) -> None:
+        nonlocal last_pct
+        if on_progress is None:
+            return
+        if final:
+            on_progress(total_bytes if total_bytes else reader.count, total_bytes)
+            return
+        if total_bytes:
+            pct = min(99, int(reader.count * 100 / total_bytes))
+            if pct == last_pct:
+                return
+            last_pct = pct
+        on_progress(reader.count, total_bytes)
 
+    try:
+        for event, elem in iterparse(reader, events=("start", "end")):
+            name = local(elem.tag)
+            if event == "start":
+                if name == "PurchaseInvoices":
+                    purchases = elem
+            elif name == "Invoice" and purchases is not None:
+                _fold_invoice(result, elem)
+                # Drop the now-processed subtree so memory stays flat across millions of rows.
+                elem.clear()
+                try:
+                    purchases.remove(elem)
+                except ValueError:
+                    pass
+                seen += 1
+                if seen % 200 == 0:
+                    _report()
+            elif name == "PurchaseInvoices":
+                purchases = None
+    finally:
+        if opened is not None:
+            opened.close()
+
+    _report(final=True)
     return result
