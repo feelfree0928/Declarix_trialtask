@@ -33,7 +33,8 @@ class handler(BaseHTTPRequestHandler):  # noqa: N801 (name required by Vercel)
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
-        status, payload = handle_post(body, self.headers.get("Content-Type", ""))
+        xhr = "xhr=1" in self.path or self.headers.get("X-Requested-With") == "XMLHttpRequest"
+        status, payload = handle_post(body, self.headers.get("Content-Type", ""), xhr)
         self._send_html(status, payload)
 
     def log_message(self, *args):

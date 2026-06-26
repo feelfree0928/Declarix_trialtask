@@ -26,21 +26,79 @@ tr.total td{font-weight:bold;background:#eef3f8}
 .btn{background:#274b6d;color:#fff;border:0;padding:.5rem 1rem;border-radius:6px;cursor:pointer}
 .err{color:#b00020;background:#fde8ea;border:1px solid #f3b4bd;padding:.8rem;border-radius:6px}
 .field{margin:.6rem 0} label{display:block;font-size:.85rem;color:#52606d;margin-bottom:.2rem}
+.bar{height:18px;background:#e3e9f0;border-radius:9px;overflow:hidden;margin:.3rem 0}
+.bar>div{height:100%;width:0;background:#274b6d;transition:width .2s}
+.bar.analyze>div{background:#2e8b57}
+.bar>div.indet{width:40%;animation:slide 1.1s infinite ease-in-out}
+@keyframes slide{0%{margin-left:-40%}100%{margin-left:100%}}
+.prog{margin:1rem 0;display:none}.prog .lbl{font-size:.85rem;color:#52606d;margin-bottom:.1rem}
 """
 
 UPLOAD_FORM = """
-<form class="upload" method="post" enctype="multipart/form-data">
+<form class="upload" id="recform" method="post" enctype="multipart/form-data">
   <div class="field">
     <label>Document 1 (SAF-T XML or D300 PDF)</label>
-    <input type="file" name="file1" required>
+    <input type="file" name="file1" id="file1" required>
   </div>
   <div class="field">
     <label>Document 2 (the other one)</label>
-    <input type="file" name="file2" required>
+    <input type="file" name="file2" id="file2" required>
   </div>
-  <button class="btn" type="submit">Reconcile Row 5.1</button>
+  <button class="btn" type="submit" id="go">Reconcile Row 5.1</button>
 </form>
 <p style="color:#52606d;font-size:.85rem">Order does not matter &mdash; document roles are detected from content.</p>
+<p class="err" id="err" style="display:none"></p>
+<div class="prog" id="upwrap"><div class="lbl" id="uplbl">Uploading 0%</div>
+  <div class="bar"><div id="upbar"></div></div></div>
+<div class="prog" id="anwrap"><div class="lbl" id="anlbl">Analyzing&hellip;</div>
+  <div class="bar analyze"><div id="anbar"></div></div></div>
+<div id="result"></div>
+<script>
+(function(){
+  var $ = function(id){ return document.getElementById(id); };
+  function fail(status, text){
+    var msg = (text && text.indexOf('<') >= 0) ? text :
+      (status === 413
+        ? 'File too large for the hosted version (~4.5 MB request limit). Larger files need the worker pipeline.'
+        : 'Upload failed' + (status ? ' (status ' + status + ')' : '') + '.');
+    $('anwrap').style.display = 'none';
+    $('err').innerHTML = msg; $('err').style.display = 'block';
+  }
+  function reconcile(){
+    var f1 = $('file1').files[0], f2 = $('file2').files[0];
+    if(!f1 || !f2){ fail(0, 'Please choose two files.'); return; }
+    $('go').disabled = true; $('err').style.display = 'none'; $('result').innerHTML = '';
+    $('upbar').style.width = '0%'; $('uplbl').textContent = 'Uploading 0%';
+    $('upwrap').style.display = 'block'; $('anwrap').style.display = 'none';
+    var anbar = $('anbar'); anbar.className = ''; anbar.style.width = '0%';
+
+    var fd = new FormData(); fd.append('file1', f1); fd.append('file2', f2);
+    var xhr = new XMLHttpRequest();
+    xhr.open('POST', '/?xhr=1');
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');  // robust XHR detection
+    xhr.upload.onprogress = function(e){
+      if(e.lengthComputable){
+        var p = Math.round(e.loaded * 100 / e.total);
+        $('upbar').style.width = p + '%'; $('uplbl').textContent = 'Uploading ' + p + '%';
+      }
+    };
+    xhr.upload.onload = function(){
+      $('upbar').style.width = '100%'; $('uplbl').textContent = 'Uploading 100%';
+      $('anwrap').style.display = 'block'; anbar.className = 'indet';  // server is now parsing
+    };
+    xhr.onload = function(){
+      $('go').disabled = false; anbar.className = '';
+      if(xhr.status === 200){ anbar.style.width = '100%'; $('result').innerHTML = xhr.responseText; }
+      else { fail(xhr.status, xhr.responseText); }
+    };
+    xhr.onerror = function(){ $('go').disabled = false; fail(0, ''); };
+    xhr.send(fd);
+  }
+  // Progressive enhancement: JS handles submit with progress; no-JS falls back to a plain POST.
+  var form = $('recform');
+  if(form){ form.addEventListener('submit', function(e){ e.preventDefault(); reconcile(); }); }
+})();
+</script>
 """
 
 
@@ -140,19 +198,26 @@ def handle_get(path: str) -> tuple[int, bytes]:
     return 200, page(UPLOAD_FORM)
 
 
-def handle_post(body: bytes, content_type: str) -> tuple[int, bytes]:
+def handle_post(body: bytes, content_type: str, xhr: bool = False) -> tuple[int, bytes]:
+    # For XHR requests the JS injects the returned result fragment into the page (keeping the
+    # progress bars visible); for a plain no-JS POST we render a full page as before.
+    def respond(status: int, fragment: str) -> tuple[int, bytes]:
+        if xhr:
+            return status, fragment.encode("utf-8")
+        return status, page(fragment + UPLOAD_FORM if status != 200 else fragment)
+
     if len(body) > MAX_UPLOAD_BYTES:
         msg = f"Upload too large (limit {MAX_UPLOAD_BYTES // (1024 * 1024)} MB)."
-        return 413, page(f"<p class='err'>{html.escape(msg)}</p>{UPLOAD_FORM}")
+        return respond(413, f"<p class='err'>{html.escape(msg)}</p>")
 
     files = [(n, b) for n, b in parse_multipart(body, content_type) if b]
     if len(files) != 2:
         msg = f"Please upload exactly two files (got {len(files)})."
-        return 400, page(f"<p class='err'>{html.escape(msg)}</p>{UPLOAD_FORM}")
+        return respond(400, f"<p class='err'>{html.escape(msg)}</p>")
 
     try:
         result = reconcile(files)
     except Exception as exc:  # surface parse/identify errors to the user
-        return 400, page(f"<p class='err'>{html.escape(str(exc))}</p>{UPLOAD_FORM}")
+        return respond(400, f"<p class='err'>{html.escape(str(exc))}</p>")
 
-    return 200, page(render_result_html(result))
+    return respond(200, render_result_html(result))
